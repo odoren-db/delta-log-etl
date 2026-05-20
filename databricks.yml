@@ -1,0 +1,66 @@
+bundle:
+  name: delta_log_etl
+
+# Override variables per environment with `--var key=value` or a target-scoped
+# `variables:` block under `targets.<name>:` below.
+variables:
+  catalog:
+    description: Unity Catalog catalog whose Delta tables we collect metrics for
+    default: main  # TODO: set to your catalog
+  schema:
+    description: Schema where the metrics tables live
+    default: delta_log_etl
+  max_workers:
+    description: ThreadPoolExecutor worker count for parallel DESCRIBE HISTORY / DETAIL
+    default: "16"
+  notify_email:
+    description: Email for on-failure notifications (leave blank to disable)
+    default: ""
+  warehouse_id:
+    description: SQL warehouse ID used by the dashboard (required)
+    default: ""  # TODO: set to a warehouse you have access to
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      # TODO: replace with your workspace host, e.g. https://<workspace>.cloud.databricks.com
+      # You can also set this via `databricks bundle deploy --profile <your-profile>`.
+      host: https://example.cloud.databricks.com
+
+resources:
+  jobs:
+    setup:
+      name: delta_log_etl_setup
+      tasks:
+        - task_key: setup
+          notebook_task:
+            notebook_path: ./src/notebooks/00_setup.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+
+    collect_metrics:
+      name: delta_log_etl_collect_metrics
+      schedule:
+        quartz_cron_expression: "0 0 6 * * ?"
+        timezone_id: UTC
+        pause_status: UNPAUSED
+      email_notifications:
+        on_failure:
+          - ${var.notify_email}
+      tasks:
+        - task_key: collect_metrics
+          notebook_task:
+            notebook_path: ./src/notebooks/01_collect_metrics.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              max_workers: ${var.max_workers}
+
+  dashboards:
+    delta_log_etl_dashboard:
+      display_name: Delta Log ETL — Table Metrics
+      file_path: ./dashboards/delta_log_etl.lvdash.json
+      warehouse_id: ${var.warehouse_id}

@@ -1,0 +1,395 @@
+{
+  "datasets": [
+    {
+      "name": "kpis",
+      "displayName": "KPIs (1-row)",
+      "queryLines": [
+        "WITH latest AS (\n",
+        "  SELECT * FROM main.delta_log_etl.table_size_daily\n",
+        "  WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM main.delta_log_etl.table_size_daily)\n",
+        "),\n",
+        "writes_7d AS (\n",
+        "  SELECT COALESCE(SUM(num_output_bytes), 0) AS bytes_written_7d\n",
+        "  FROM main.delta_log_etl.table_commit_metrics\n",
+        "  WHERE commit_timestamp >= date_sub(current_date(), 7)\n",
+        ")\n",
+        "SELECT\n",
+        "  SUM(latest.size_bytes) AS total_bytes,\n",
+        "  COUNT(*) AS table_count,\n",
+        "  (SELECT bytes_written_7d FROM writes_7d) AS bytes_written_7d\n",
+        "FROM latest"
+      ]
+    },
+    {
+      "name": "latest_sizes",
+      "displayName": "Latest size snapshot (per table)",
+      "queryLines": [
+        "SELECT schema_name, table_name, table_full_name, table_type, size_bytes, num_files\n",
+        "FROM main.delta_log_etl.table_size_daily\n",
+        "WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM main.delta_log_etl.table_size_daily)"
+      ]
+    },
+    {
+      "name": "daily_size_total",
+      "displayName": "Catalog total size by day",
+      "queryLines": [
+        "SELECT snapshot_date, SUM(size_bytes) AS total_bytes\n",
+        "FROM main.delta_log_etl.table_size_daily\n",
+        "GROUP BY snapshot_date\n",
+        "ORDER BY snapshot_date"
+      ]
+    },
+    {
+      "name": "size_by_schema",
+      "displayName": "Size by schema (top 8 + Other)",
+      "queryLines": [
+        "WITH per_schema AS (\n",
+        "  SELECT schema_name, SUM(size_bytes) AS bytes\n",
+        "  FROM main.delta_log_etl.table_size_daily\n",
+        "  WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM main.delta_log_etl.table_size_daily)\n",
+        "  GROUP BY schema_name\n",
+        "),\n",
+        "ranked AS (\n",
+        "  SELECT schema_name, bytes, ROW_NUMBER() OVER (ORDER BY bytes DESC NULLS LAST) AS rn FROM per_schema\n",
+        ")\n",
+        "SELECT CASE WHEN rn <= 8 THEN schema_name ELSE 'OTHER' END AS schema_bucket,\n",
+        "       SUM(bytes) AS bytes\n",
+        "FROM ranked\n",
+        "GROUP BY schema_bucket\n",
+        "ORDER BY bytes DESC NULLS LAST"
+      ]
+    },
+    {
+      "name": "daily_writes_by_op",
+      "displayName": "Daily bytes written by operation (top 6 ops + OTHER)",
+      "queryLines": [
+        "WITH ops AS (\n",
+        "  SELECT operation, SUM(num_output_bytes) AS total\n",
+        "  FROM main.delta_log_etl.table_commit_metrics\n",
+        "  WHERE commit_timestamp >= date_sub(current_date(), 90)\n",
+        "    AND num_output_bytes IS NOT NULL\n",
+        "  GROUP BY operation\n",
+        "),\n",
+        "top_ops AS (\n",
+        "  SELECT operation FROM ops ORDER BY total DESC NULLS LAST LIMIT 6\n",
+        ")\n",
+        "SELECT\n",
+        "  DATE_TRUNC('DAY', commit_timestamp) AS commit_date,\n",
+        "  CASE WHEN c.operation IN (SELECT operation FROM top_ops) THEN c.operation ELSE 'OTHER' END AS op,\n",
+        "  SUM(num_output_bytes) AS bytes_written\n",
+        "FROM main.delta_log_etl.table_commit_metrics c\n",
+        "WHERE commit_timestamp >= date_sub(current_date(), 90)\n",
+        "GROUP BY commit_date, op\n",
+        "ORDER BY commit_date, op"
+      ]
+    },
+    {
+      "name": "top_writers",
+      "displayName": "Top 20 tables by all-time bytes written",
+      "queryLines": [
+        "SELECT\n",
+        "  table_full_name,\n",
+        "  SUM(num_output_bytes) AS bytes_written,\n",
+        "  COUNT(*) AS commits,\n",
+        "  SUM(CASE WHEN operation = 'OPTIMIZE' THEN 1 ELSE 0 END) AS optimize_commits\n",
+        "FROM main.delta_log_etl.table_commit_metrics\n",
+        "GROUP BY table_full_name\n",
+        "HAVING SUM(num_output_bytes) IS NOT NULL AND SUM(num_output_bytes) > 0\n",
+        "ORDER BY bytes_written DESC\n",
+        "LIMIT 20"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "overview",
+      "displayName": "Overview",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1",
+      "layout": [
+        {
+          "widget": {
+            "name": "title",
+            "multilineTextboxSpec": {
+              "lines": ["## Delta Log ETL — Table Metrics"]
+            }
+          },
+          "position": {"x": 0, "y": 0, "width": 12, "height": 1}
+        },
+        {
+          "widget": {
+            "name": "subtitle",
+            "multilineTextboxSpec": {
+              "lines": ["Storage size and write activity across every Delta table in `main`. `bytes_written` is bytes written by a commit (write activity) — not size delta. `OPTIMIZE` rewrites a lot of bytes without changing size. Pair with the size-over-time chart for storage growth."]
+            }
+          },
+          "position": {"x": 0, "y": 1, "width": 12, "height": 1}
+        },
+        {
+          "widget": {
+            "name": "kpi_total_bytes",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "kpis",
+                "fields": [{"name": "total_bytes", "expression": "`total_bytes`"}],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "total_bytes",
+                  "displayName": "Total bytes (latest snapshot)",
+                  "format": {"type": "number-plain", "decimalPlaces": {"type": "max", "places": 0}}
+                }
+              },
+              "frame": {"showTitle": true, "title": "Total bytes"}
+            }
+          },
+          "position": {"x": 0, "y": 2, "width": 4, "height": 3}
+        },
+        {
+          "widget": {
+            "name": "kpi_table_count",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "kpis",
+                "fields": [{"name": "table_count", "expression": "`table_count`"}],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {"fieldName": "table_count", "displayName": "Delta tables tracked"}
+              },
+              "frame": {"showTitle": true, "title": "Delta tables tracked"}
+            }
+          },
+          "position": {"x": 4, "y": 2, "width": 4, "height": 3}
+        },
+        {
+          "widget": {
+            "name": "kpi_writes_7d",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "kpis",
+                "fields": [{"name": "bytes_written_7d", "expression": "`bytes_written_7d`"}],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "bytes_written_7d",
+                  "displayName": "Bytes written (last 7d)",
+                  "format": {"type": "number-plain", "decimalPlaces": {"type": "max", "places": 0}}
+                }
+              },
+              "frame": {"showTitle": true, "title": "Bytes written (last 7d)"}
+            }
+          },
+          "position": {"x": 8, "y": 2, "width": 4, "height": 3}
+        },
+        {
+          "widget": {
+            "name": "header_size",
+            "multilineTextboxSpec": {"lines": ["### Size & growth"]}
+          },
+          "position": {"x": 0, "y": 5, "width": 12, "height": 1}
+        },
+        {
+          "widget": {
+            "name": "chart_size_over_time",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "daily_size_total",
+                "fields": [
+                  {"name": "snapshot_date", "expression": "`snapshot_date`"},
+                  {"name": "total_bytes", "expression": "`total_bytes`"}
+                ],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {"fieldName": "snapshot_date", "scale": {"type": "temporal"}, "displayName": "Date"},
+                "y": {"fieldName": "total_bytes", "scale": {"type": "quantitative"}, "displayName": "Total bytes"}
+              },
+              "frame": {"showTitle": true, "title": "Catalog size over time"}
+            }
+          },
+          "position": {"x": 0, "y": 6, "width": 6, "height": 5}
+        },
+        {
+          "widget": {
+            "name": "chart_size_by_schema",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "size_by_schema",
+                "fields": [
+                  {"name": "schema_bucket", "expression": "`schema_bucket`"},
+                  {"name": "bytes", "expression": "`bytes`"}
+                ],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {"fieldName": "bytes", "scale": {"type": "quantitative"}, "displayName": "Bytes"},
+                "y": {"fieldName": "schema_bucket", "scale": {"type": "categorical"}, "displayName": "Schema"}
+              },
+              "frame": {"showTitle": true, "title": "Size by schema (top 8 + Other)"}
+            }
+          },
+          "position": {"x": 6, "y": 6, "width": 6, "height": 5}
+        },
+        {
+          "widget": {
+            "name": "chart_top_tables_size",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "latest_sizes",
+                "fields": [
+                  {"name": "table_full_name", "expression": "`table_full_name`"},
+                  {"name": "size_bytes", "expression": "`size_bytes`"}
+                ],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {"fieldName": "size_bytes", "scale": {"type": "quantitative"}, "displayName": "Bytes"},
+                "y": {
+                  "fieldName": "table_full_name",
+                  "scale": {"type": "categorical"},
+                  "displayName": "Table",
+                  "axis": {"sortByField": "size_bytes", "sortDirection": "DESC"}
+                }
+              },
+              "frame": {"showTitle": true, "title": "Top tables by current size"}
+            }
+          },
+          "position": {"x": 0, "y": 11, "width": 6, "height": 6}
+        },
+        {
+          "widget": {
+            "name": "chart_table_type",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "latest_sizes",
+                "fields": [
+                  {"name": "table_type", "expression": "`table_type`"},
+                  {"name": "count(*)", "expression": "COUNT(`table_full_name`)"}
+                ],
+                "disaggregated": false
+              }
+            }],
+            "spec": {
+              "version": 3,
+              "widgetType": "pie",
+              "encodings": {
+                "angle": {"fieldName": "count(*)", "scale": {"type": "quantitative"}, "displayName": "Tables"},
+                "color": {"fieldName": "table_type", "scale": {"type": "categorical"}, "displayName": "Type"}
+              },
+              "frame": {"showTitle": true, "title": "Managed vs external"}
+            }
+          },
+          "position": {"x": 6, "y": 11, "width": 6, "height": 6}
+        },
+        {
+          "widget": {
+            "name": "header_writes",
+            "multilineTextboxSpec": {"lines": ["### Write activity (last 90 days)"]}
+          },
+          "position": {"x": 0, "y": 17, "width": 12, "height": 1}
+        },
+        {
+          "widget": {
+            "name": "chart_daily_writes",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "daily_writes_by_op",
+                "fields": [
+                  {"name": "commit_date", "expression": "`commit_date`"},
+                  {"name": "op", "expression": "`op`"},
+                  {"name": "bytes_written", "expression": "`bytes_written`"}
+                ],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {"fieldName": "commit_date", "scale": {"type": "temporal"}, "displayName": "Day"},
+                "y": {"fieldName": "bytes_written", "scale": {"type": "quantitative"}, "displayName": "Bytes written", "stack": true},
+                "color": {"fieldName": "op", "scale": {"type": "categorical"}, "displayName": "Operation"}
+              },
+              "frame": {"showTitle": true, "title": "Daily bytes written by operation"}
+            }
+          },
+          "position": {"x": 0, "y": 18, "width": 12, "height": 5}
+        },
+        {
+          "widget": {
+            "name": "header_noisy",
+            "multilineTextboxSpec": {"lines": ["### Top noisy tables (all-time write volume)"]}
+          },
+          "position": {"x": 0, "y": 23, "width": 12, "height": 1}
+        },
+        {
+          "widget": {
+            "name": "table_top_writers",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "top_writers",
+                "fields": [
+                  {"name": "table_full_name", "expression": "`table_full_name`"},
+                  {"name": "bytes_written", "expression": "`bytes_written`"},
+                  {"name": "commits", "expression": "`commits`"},
+                  {"name": "optimize_commits", "expression": "`optimize_commits`"}
+                ],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 1,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {"fieldName": "table_full_name", "displayName": "Table"},
+                  {"fieldName": "bytes_written", "displayName": "Bytes written (all-time)"},
+                  {"fieldName": "commits", "displayName": "Commits"},
+                  {"fieldName": "optimize_commits", "displayName": "OPTIMIZE commits"}
+                ]
+              },
+              "frame": {"showTitle": true, "title": "Top 20 noisy tables"}
+            }
+          },
+          "position": {"x": 0, "y": 24, "width": 12, "height": 6}
+        }
+      ]
+    }
+  ]
+}

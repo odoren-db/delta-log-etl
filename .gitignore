@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.pyc
+.env
+.venv/
+.ipynb_checkpoints/
+
+# Databricks Asset Bundles local state
+.bundle/
+.databricks/
